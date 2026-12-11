@@ -1,0 +1,129 @@
+[
+ {
+  "image": "/home/vikas-more/Program Files/Aditya/fault_model/examples/glass_insulator_missing_cap.jpg",
+  "name": "glass_insulator_missing_cap",
+  "width": 640,
+  "height": 360,
+  "faulty": true,
+  "fault_probability": 0.9967,
+  "threshold": 0.527,
+  "defect_type": "missing-cap",
+  "class_probabilities": {
+   "good": 0.0033,
+   "rust": 0.002,
+   "missing-cap": 0.9705,
+   "bird-nest": 0.0242
+  },
+  "boxes": [
+   {
+    "box": [
+     288,
+     106,
+     592,
+     163
+    ],
+    "peak": 1.0,
+    "area_frac": 0.1229,
+    "core_box": true
+   }
+  ]
+ },
+ {
+  "image": "/home/vikas-more/Program Files/Aditya/fault_model/examples/polymer_shackle_rust.jpg",
+  "name": "polymer_shackle_rust",
+  "width": 639,
+  "height": 640,
+  "faulty": true,
+  "fault_probability": 0.9738,
+  "threshold": 0.527,
+  "defect_type": "rust",
+  "class_probabilities": {
+   "good": 0.0262,
+   "rust": 0.7713,
+   "missing-cap": 0.082,
+   "bird-nest": 0.1206
+  },
+  "boxes": [
+   {
+    "box": [
+     251,
+     114,
+     398,
+     315
+    ],
+    "peak": 1.0,
+    "area_frac": 0.0554,
+    "core_box": false
+   }
+  ]
+ },
+ {
+  "image": "/home/vikas-more/Program Files/Aditya/fault_model/examples/vari_grip_bird_nest.jpg",
+  "name": "vari_grip_bird_nest",
+  "width": 640,
+  "height": 640,
+  "faulty": true,
+  "fault_probability": 0.9741,
+  "threshold": 0.527,
+  "defect_type": "bird-nest",
+  "class_probabilities": {
+   "good": 0.0259,
+   "rust": 0.0256,
+   "missing-cap": 0.0203,
+   "bird-nest": 0.9281
+  },
+  "boxes": [
+   {
+    "box": [
+     121,
+     0,
+     276,
+     225
+    ],
+    "peak": 1.0,
+    "area_frac": 0.0633,
+    "core_box": false
+   }
+  ]
+ },
+ {
+  "image": "/home/vikas-more/Program Files/Aditya/fault_model/examples/yoke_suspension_rust.jpg",
+  "name": "yoke_suspension_rust",
+  "width": 639,
+  "height": 640,
+  "faulty": true,
+  "fault_probability": 0.99,
+  "threshold": 0.527,
+  "defect_type": "rust",
+  "class_probabilities": {
+   "good": 0.01,
+   "rust": 0.7844,
+   "missing-cap": 0.0211,
+   "bird-nest": 0.1845
+  },
+  "boxes": [
+   {
+    "box": [
+     131,
+     0,
+     303,
+     208
+    ],
+    "peak": 1.0,
+    "area_frac": 0.0629,
+    "core_box": false
+   },
+   {
+    "box": [
+     158,
+     268,
+     276,
+     459
+    ],
+    "peak": 0.957,
+    "area_frac": 0.0326,
+    "core_box": false
+   }
+  ]
+ }
+]
