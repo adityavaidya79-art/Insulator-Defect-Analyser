@@ -1,8 +1,9 @@
 services:
   - type: web
-    name: transmission-line-defect-classifier
+    name: insulator-defect-analyser
     runtime: python
     plan: free
+    autoDeploy: true
     buildCommand: pip install -r requirements-render.txt
     startCommand: python app.py
     healthCheckPath: /
@@ -14,3 +15,5 @@ services:
       # Fewer malloc arenas keeps the multi-threaded server's memory well under the free plan's 512 MB
       - key: MALLOC_ARENA_MAX
         value: "2"
+      - key: GRADIO_ANALYTICS_ENABLED
+        value: "False"

@@ -45,9 +45,9 @@ Tested in a Render-like setup, the app uses at most **about 440 MB of RAM**, und
 Render deploys straight from your GitHub repo:
 
 ```bash
-cd "/home/vikas-more/Program Files/Aditya/fault_model"
+cd Insulator-Defect-Analyser
 git add .
-git status        # check: models/best.pt, models/best_traced.pt, app.py, render.yaml... should be listed
+git status        # check: models/best.pt, models/best_traced.pt, app.py, camera_stream.py, render.yaml... should be listed
                   #        .venv/, cache/ and the dataset should NOT be listed
 git commit -m "Add web app and Render deployment"
 git push origin main
@@ -61,8 +61,8 @@ git push origin main
 ### Step 3: Create the service from the Blueprint
 
 1. In the Render dashboard, click **New +** → **Blueprint**.
-2. Connect the repository **`vikas-more16/transmission-line-defect-classifier`**. If it isn't listed, click **Configure account** and give Render access to it.
-3. Render reads `render.yaml` and shows one web service, **transmission-line-defect-classifier**, on the **Free** plan.
+2. Connect the repository **`adityavaidya79-art/Insulator-Defect-Analyser`**. If it isn't listed, click **Configure account** and give Render access to it.
+3. Render reads `render.yaml` and shows one web service, **insulator-defect-analyser**, on the **Free** plan.
 4. Click **Apply** (or **Deploy Blueprint**).
 
 <details>

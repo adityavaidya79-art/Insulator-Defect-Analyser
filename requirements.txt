@@ -6,3 +6,5 @@ pillow
 matplotlib
 gradio
 reportlab
+cryptography
+httpx

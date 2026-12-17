@@ -6,17 +6,32 @@ Render / Hugging Face: this file is the entry point (see DEPLOY.md)
 """
 import argparse
 import csv
+from io import BytesIO
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
+import fastapi
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 import gradio as gr
 from PIL import Image, ImageOps
+import uvicorn
 
+from camera_stream import (
+    MobileFrameHub,
+    ensure_local_tls_cert,
+    get_local_ip,
+    iter_stream_frames,
+    render_mobile_html,
+    resolve_and_grab,
+    scan_wifi_cameras,
+)
 from config import ROOT
 from localize import draw_regions, heatmap_overlay
 from predict import FaultDetector
@@ -33,6 +48,15 @@ OUT_ROOT = Path(tempfile.gettempdir()) / "fault_reports"   # per-request folders
 LIVE_STREAM_EVERY = 0.5
 LIVE_AUTO_LOG_COOLDOWN = 3.0
 MAX_LIVE_LOG = 100
+SOURCE_LAPTOP = "Laptop webcam"
+SOURCE_WIFI = "Wi-Fi IP camera (Phone app)"
+SOURCE_MOBILE = "Phone browser (/mobile)"
+SERVER_PORT = int(os.environ.get("PORT", 7860))
+MOBILE_HTTPS_PORT = int(os.environ.get("MOBILE_HTTPS_PORT", SERVER_PORT + 1))
+
+MOBILE_HUB = MobileFrameHub()
+STREAM_STOPS: dict[str, threading.Event] = {}
+STREAM_STOPS_LOCK = threading.Lock()
 
 CSS = """
 .verdict {border-radius: 14px; padding: 22px 24px; color: #fff; text-align: center;}
@@ -157,6 +181,7 @@ def classify_batch(files):
 
 def _empty_live_state():
     return {
+        "stream_id": uuid.uuid4().hex,
         "out_dir": None,
         "frames": 0,
         "faults": 0,
@@ -167,6 +192,26 @@ def _empty_live_state():
         "gallery": [],
         "last_frame": None,
     }
+
+
+def _new_stream_stop(state):
+    sid = state["stream_id"]
+    ev = threading.Event()
+    with STREAM_STOPS_LOCK:
+        prev = STREAM_STOPS.get(sid)
+        if prev is not None:
+            prev.set()
+        STREAM_STOPS[sid] = ev
+    return ev
+
+
+def _stop_stream(state):
+    if not state or "stream_id" not in state:
+        return
+    with STREAM_STOPS_LOCK:
+        ev = STREAM_STOPS.get(state["stream_id"])
+        if ev is not None:
+            ev.set()
 
 
 def live_stats_html(state):
@@ -207,11 +252,8 @@ def _append_live_log(state, img, r, marked_img, heat_img, ts_label):
         state["gallery"] = state["gallery"][-MAX_LIVE_LOG:]
 
 
-def process_live_frame(frame, show_heatmap, auto_log, threshold, state):
-    if frame is None:
-        return (gr.skip(),) * 8
+def _evaluate_live_pil(img, show_heatmap, auto_log, threshold, state):
     state = state or _empty_live_state()
-    img = Image.fromarray(frame).convert("RGB")
     t0 = time.perf_counter()
     r = detector.predict(img, locate=True, threshold=threshold)
     latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -238,6 +280,117 @@ def process_live_frame(frame, show_heatmap, auto_log, threshold, state):
         list(reversed(state["rows"])),
         list(reversed(state["gallery"])),
         state,
+    )
+
+
+def process_live_frame(frame, show_heatmap, auto_log, threshold, state):
+    if frame is None:
+        return (gr.skip(),) * 8
+    img = Image.fromarray(frame).convert("RGB")
+    return _evaluate_live_pil(img, show_heatmap, auto_log, threshold, state)
+
+
+def switch_camera_source(source, state):
+    _stop_stream(state)
+    return (
+        gr.Group(visible=source == SOURCE_LAPTOP),
+        gr.Group(visible=source == SOURCE_WIFI),
+        gr.Group(visible=source == SOURCE_MOBILE),
+    )
+
+
+def scan_wifi_handler():
+    found = scan_wifi_cameras()
+    if not found:
+        return (
+            gr.Dropdown(choices=[], value=None),
+            gr.skip(),
+            f"No cameras found on local subnet (`{get_local_ip()}`). Make sure IP Webcam / DroidCam is running on the same Wi-Fi, or enter the URL manually.",
+        )
+    first_url = found[0][1]
+    return (
+        gr.Dropdown(choices=found, value=first_url),
+        first_url,
+        f"Found **{len(found)}** candidate camera(s) on Wi-Fi. Selected `{first_url}`.",
+    )
+
+
+def test_wifi_handler(url):
+    try:
+        resolved, mode, img = resolve_and_grab(url)
+        return resolved, f"Connected to `{resolved}` ({mode}, {img.width}x{img.height})."
+    except Exception as exc:
+        return gr.skip(), f"Connection failed: {exc}"
+
+
+def stream_wifi_camera(url, show_heatmap, auto_log, threshold, state):
+    state = state or _empty_live_state()
+    stop_event = _new_stream_stop(state)
+    try:
+        for img in iter_stream_frames(url, stop_event, min_interval=LIVE_STREAM_EVERY):
+            if stop_event.is_set():
+                break
+            outputs = _evaluate_live_pil(img, show_heatmap, auto_log, threshold, state)
+            state = outputs[-1]
+            yield (*outputs, f"Streaming from `{url.strip()}`")
+    except Exception as exc:
+        yield (*(gr.skip(),) * 8, f"Wi-Fi camera error: {exc}")
+
+
+def stop_wifi_handler(state):
+    _stop_stream(state)
+    return "Wi-Fi stream stopped."
+
+
+def _mobile_live_url():
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+    if render_url:
+        return f"{render_url}/mobile", True
+    return f"https://{get_local_ip()}:{MOBILE_HTTPS_PORT}/mobile", False
+
+
+def listen_mobile_camera(show_heatmap, auto_log, threshold, state):
+    state = state or _empty_live_state()
+    stop_event = _new_stream_stop(state)
+    last_seq = 0
+    mobile_url, _ = _mobile_live_url()
+    yield (*(gr.skip(),) * 8, f"Listening for live phone video from `{mobile_url}`...")
+    while not stop_event.is_set():
+        last_seq, img = MOBILE_HUB.wait_next(last_seq, stop_event, timeout=0.5)
+        if stop_event.is_set():
+            break
+        if img is None:
+            continue
+        outputs = _evaluate_live_pil(img, show_heatmap, auto_log, threshold, state)
+        state = outputs[-1]
+        yield (*outputs, f"Live phone camera active ({datetime.now().strftime('%H:%M:%S')})")
+
+
+def stop_mobile_handler(state):
+    _stop_stream(state)
+    return "Stopped listening for phone frames."
+
+
+def mobile_companion_html():
+    https_url, is_hosted = _mobile_live_url()
+    if is_hosted:
+        extra_note = "3. Allow camera access on your phone and tap <b>▶ Start Live Camera</b>."
+    else:
+        http_url = f"http://{get_local_ip()}:{SERVER_PORT}/mobile"
+        extra_note = (
+            f'3. On the one-time local certificate prompt, tap <b>Advanced → Proceed</b>, then tap <b>▶ Start Live Camera</b>.<br/>'
+            f'<span style="opacity:.75;">(Photo-capture fallback over plain HTTP: <code>{http_url}</code>)</span>'
+        )
+    return (
+        f'<div style="border:1px solid rgba(128,128,128,.3);border-radius:10px;padding:12px 14px;">'
+        f'<div style="font-weight:700;margin-bottom:6px;">Live mobile camera URL (HTTPS):</div>'
+        f'<div style="font-family:monospace;font-size:1.05rem;padding:8px 10px;border-radius:8px;'
+        f'background:rgba(37,99,235,.14);word-break:break-all;">{https_url}</div>'
+        f'<div style="font-size:.85rem;opacity:.88;margin-top:8px;line-height:1.45;">'
+        f'1. Click <b>Start listening</b> below.<br/>'
+        f'2. Open the <b>https://</b> link above on your phone browser.<br/>'
+        f'{extra_note}'
+        f'</div></div>'
     )
 
 
@@ -319,19 +472,45 @@ with gr.Blocks(title="Transmission Line Defect Classifier", delete_cache=(3600, 
     with gr.Tab("Live monitoring"):
         live_state = gr.State(_empty_live_state)
         gr.Markdown(
-            "Stream live frames from your laptop webcam for real-time defect inspection. "
-            "Faulty detections are automatically logged (at most once every 3 seconds) and can be exported to CSV or PDF."
+            "Inspect live frames from your laptop webcam, a mobile IP camera app on the same Wi-Fi (e.g. IP Webcam / DroidCam), "
+            "or a phone browser via `/mobile`. Faulty detections are automatically logged (every 3 seconds) and exportable to CSV/PDF."
         )
         with gr.Row():
             with gr.Column(scale=1):
-                cam = gr.Image(
-                    sources=["webcam"],
-                    streaming=True,
-                    type="numpy",
-                    label="Live webcam feed",
-                    height=380,
-                    webcam_options=gr.WebcamOptions(mirror=False),
+                cam_source = gr.Radio(
+                    [SOURCE_LAPTOP, SOURCE_WIFI, SOURCE_MOBILE],
+                    value=SOURCE_LAPTOP,
+                    label="Camera source",
                 )
+                with gr.Group(visible=True) as laptop_panel:
+                    cam = gr.Image(
+                        sources=["webcam"],
+                        streaming=True,
+                        type="numpy",
+                        label="Live laptop webcam",
+                        height=340,
+                        webcam_options=gr.WebcamOptions(mirror=False),
+                    )
+                with gr.Group(visible=False) as wifi_panel:
+                    wifi_url = gr.Textbox(
+                        label="Mobile / Wi-Fi camera URL (MJPEG or snapshot)",
+                        placeholder="http://192.168.1.42:8080/video",
+                    )
+                    with gr.Row():
+                        scan_btn = gr.Button("Scan Wi-Fi")
+                        discovered_cams = gr.Dropdown(label="Discovered cameras", choices=[], interactive=True)
+                    with gr.Row():
+                        test_wifi_btn = gr.Button("Test connection")
+                        start_wifi_btn = gr.Button("Start Wi-Fi stream", variant="primary")
+                        stop_wifi_btn = gr.Button("Stop")
+                    wifi_status = gr.Markdown("Enter an IP Webcam (`/video` or `/shot.jpg`) or DroidCam (`/video`) URL on the same Wi-Fi.")
+                with gr.Group(visible=False) as mobile_panel:
+                    gr.HTML(mobile_companion_html())
+                    with gr.Row():
+                        start_mobile_btn = gr.Button("Start listening", variant="primary")
+                        stop_mobile_btn = gr.Button("Stop")
+                    mobile_status = gr.Markdown("Click **Start listening**, then send frames from `/mobile` on your phone.")
+
                 threshold_slider = gr.Slider(
                     0.10, 0.95,
                     value=round(float(detector.threshold), 3),
@@ -374,6 +553,29 @@ with gr.Blocks(title="Transmission Line Defect Classifier", delete_cache=(3600, 
             stream_every=LIVE_STREAM_EVERY,
             show_progress="hidden",
         )
+        scan_btn.click(scan_wifi_handler, None, [discovered_cams, wifi_url, wifi_status])
+        discovered_cams.change(lambda v: v or gr.skip(), discovered_cams, wifi_url)
+        test_wifi_btn.click(test_wifi_handler, wifi_url, [wifi_url, wifi_status])
+        wifi_evt = start_wifi_btn.click(
+            stream_wifi_camera,
+            inputs=[wifi_url, show_heatmap, auto_log, threshold_slider, live_state],
+            outputs=[*live_outputs, wifi_status],
+            show_progress="hidden",
+        )
+        mobile_evt = start_mobile_btn.click(
+            listen_mobile_camera,
+            inputs=[show_heatmap, auto_log, threshold_slider, live_state],
+            outputs=[*live_outputs, mobile_status],
+            show_progress="hidden",
+        )
+        stop_wifi_btn.click(stop_wifi_handler, live_state, wifi_status, cancels=[wifi_evt])
+        stop_mobile_btn.click(stop_mobile_handler, live_state, mobile_status, cancels=[mobile_evt])
+        cam_source.change(
+            switch_camera_source,
+            inputs=[cam_source, live_state],
+            outputs=[laptop_panel, wifi_panel, mobile_panel],
+            cancels=[wifi_evt, mobile_evt],
+        )
         show_heatmap.change(lambda v: gr.Image(visible=v), show_heatmap, live_heatmap)
         snap_btn.click(capture_live_snapshot, [threshold_slider, live_state], [live_table, live_gallery, live_state])
         live_clear_btn.click(
@@ -404,11 +606,73 @@ with gr.Blocks(title="Transmission Line Defect Classifier", delete_cache=(3600, 
     )
 
 
+def _register_mobile_routes(web):
+    @web.get("/mobile", response_class=HTMLResponse)
+    def mobile_page():
+        return HTMLResponse(render_mobile_html())
+
+    @web.post("/api/mobile-frame")
+    async def mobile_frame(file: fastapi.UploadFile = fastapi.File(...)):
+        raw = await file.read()
+        img = ImageOps.exif_transpose(Image.open(BytesIO(raw))).convert("RGB")
+        MOBILE_HUB.push(img)
+        r = detector.predict(img, locate=False)
+        return JSONResponse({
+            "faulty": r["faulty"],
+            "defect_type": DEFECT_NAMES[r["defect_type"]] if r["faulty"] else None,
+            "fault_probability": r["fault_probability"],
+        })
+
+
+def create_web_app():
+    web = fastapi.FastAPI()
+    _register_mobile_routes(web)
+    return gr.mount_gradio_app(web, demo, path="/", theme=gr.themes.Soft(), css=CSS)
+
+
+def create_mobile_https_app():
+    web = fastapi.FastAPI()
+
+    @web.get("/")
+    def mobile_root():
+        return RedirectResponse(url="/mobile")
+
+    _register_mobile_routes(web)
+    return web
+
+
+def _start_mobile_https_server(host, port, lan_ip):
+    cert_path, key_path = ensure_local_tls_cert(lan_ip)
+    if not cert_path or not key_path:
+        return None
+    config = uvicorn.Config(
+        create_mobile_https_app(),
+        host=host,
+        port=port,
+        ssl_certfile=cert_path,
+        ssl_keyfile=key_path,
+        log_level="warning",
+    )
+    server = uvicorn.Server(config)
+    threading.Thread(target=server.run, daemon=True).start()
+    return server
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--share", action="store_true", help="create a temporary public link")
-    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 7860)))
+    ap.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    ap.add_argument("--port", type=int, default=SERVER_PORT)
+    ap.add_argument("--mobile-https-port", type=int, default=MOBILE_HTTPS_PORT)
     args = ap.parse_args()
-    # On a host like Render, PORT is set and the app must listen on all interfaces.
-    host = "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
-    demo.launch(share=args.share, server_name=host, server_port=args.port, theme=gr.themes.Soft(), css=CSS)
+    SERVER_PORT = args.port
+    MOBILE_HTTPS_PORT = args.mobile_https_port
+    if args.share:
+        demo.launch(share=True, server_name=args.host, server_port=args.port, theme=gr.themes.Soft(), css=CSS)
+    else:
+        lan_ip = get_local_ip()
+        print(f"Dashboard: http://127.0.0.1:{args.port}/")
+        if "PORT" not in os.environ:
+            _start_mobile_https_server(args.host, args.mobile_https_port, lan_ip)
+            print(f"Live mobile camera (HTTPS): https://{lan_ip}:{args.mobile_https_port}/mobile")
+        uvicorn.run(create_web_app(), host=args.host, port=args.port)
