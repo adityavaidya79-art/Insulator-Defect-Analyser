@@ -44,10 +44,11 @@ class FaultDetector:
         self.tf = eval_transform(meta["img_size"])
 
     @torch.no_grad()
-    def predict(self, image, locate=False):
+    def predict(self, image, locate=False, threshold=None):
         """image: file path or PIL image. Returns a dict with the verdict and probabilities.
         With locate=True it also returns the image size and, for a faulty image, "regions" (boxes around
         the defect) and "activation_map" (the model's class activation map, for a heatmap); see localize.py."""
+        thresh = self.threshold if threshold is None else float(threshold)
         img = load_rgb(image) if isinstance(image, (str, Path)) else image.convert("RGB")
         x = self.tf(img).unsqueeze(0).to(self.device)
         out, out_flip = self.model(x), self.model(torch.flip(x, dims=[3]))
@@ -58,7 +59,7 @@ class FaultDetector:
             logits, logits_f, cams = out, out_flip, None
         probs = torch.softmax(((logits + logits_f) / 2).float(), 1)[0].cpu()
         p_fault = float(1 - probs[0])
-        faulty = p_fault >= self.threshold
+        faulty = p_fault >= thresh
         defect = int(probs[1:].argmax()) + 1
         result = {
             "faulty": faulty,
@@ -69,7 +70,7 @@ class FaultDetector:
         }
         if locate:
             result["width"], result["height"] = img.size
-            result["threshold"] = round(float(self.threshold), 4)
+            result["threshold"] = round(thresh, 4)
             located = faulty and cams is not None
             cam = cams[0, defect].cpu() if located else None
             result["regions"] = find_regions(cam, *img.size) if located else []
