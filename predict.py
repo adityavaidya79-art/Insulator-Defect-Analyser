@@ -44,20 +44,29 @@ class FaultDetector:
         self.tf = eval_transform(meta["img_size"])
 
     @torch.no_grad()
-    def predict(self, image, locate=False, threshold=None):
+    def predict(self, image, locate=False, threshold=None, tta=True):
         """image: file path or PIL image. Returns a dict with the verdict and probabilities.
         With locate=True it also returns the image size and, for a faulty image, "regions" (boxes around
         the defect) and "activation_map" (the model's class activation map, for a heatmap); see localize.py."""
         thresh = self.threshold if threshold is None else float(threshold)
         img = load_rgb(image) if isinstance(image, (str, Path)) else image.convert("RGB")
         x = self.tf(img).unsqueeze(0).to(self.device)
-        out, out_flip = self.model(x), self.model(torch.flip(x, dims=[3]))
-        if isinstance(out, tuple):  # (logits, cams); older TorchScript exports return logits only
-            (logits, cams), (logits_f, cams_f) = out, out_flip
-            cams = (cams.relu() + torch.flip(cams_f.relu(), dims=[3])) / 2
+        out = self.model(x)
+        if tta:
+            out_flip = self.model(torch.flip(x, dims=[3]))
+            if isinstance(out, tuple):  # (logits, cams); older TorchScript exports return logits only
+                (logits, cams), (logits_f, cams_f) = out, out_flip
+                cams = (cams.relu() + torch.flip(cams_f.relu(), dims=[3])) / 2
+            else:
+                logits, logits_f, cams = out, out_flip, None
+            logits = (logits + logits_f) / 2
         else:
-            logits, logits_f, cams = out, out_flip, None
-        probs = torch.softmax(((logits + logits_f) / 2).float(), 1)[0].cpu()
+            if isinstance(out, tuple):
+                logits, cams = out
+                cams = cams.relu()
+            else:
+                logits, cams = out, None
+        probs = torch.softmax(logits.float(), 1)[0].cpu()
         p_fault = float(1 - probs[0])
         faulty = p_fault >= thresh
         defect = int(probs[1:].argmax()) + 1

@@ -158,7 +158,7 @@ def resolve_and_grab(url, timeout=4.0):
         raise RuntimeError("URL returned an HTML page instead of a video/image stream. Append /video or /shot.jpg.")
 
 
-def iter_stream_frames(url, stop_event, min_interval=0.4, timeout=5.0):
+def iter_stream_frames(url, stop_event, min_interval=0.15, timeout=5.0):
     """Continuously yield PIL.Image frames from an HTTP MJPEG or snapshot camera URL until stop_event is set."""
     resolved, mode, first_img = resolve_and_grab(url, timeout=timeout)
     yield first_img
@@ -211,6 +211,8 @@ class MobileFrameHub:
         self._seq = 0
         self._image = None
         self._updated_at = 0.0
+        self._listener_seen_at = 0.0
+        self._last_result = None
 
     def push(self, img):
         with self._cond:
@@ -220,10 +222,28 @@ class MobileFrameHub:
             self._cond.notify_all()
             return self._seq
 
-    def wait_next(self, last_seq, stop_event, timeout=0.5):
+    def set_result(self, result):
         with self._cond:
+            self._last_result = {
+                "faulty": result["faulty"],
+                "defect_type": result["defect_type"],
+                "fault_probability": result["fault_probability"],
+            }
+
+    def get_result(self):
+        with self._cond:
+            return dict(self._last_result) if self._last_result else None
+
+    def has_active_listener(self, max_age=2.0):
+        with self._cond:
+            return (time.time() - self._listener_seen_at) <= max_age
+
+    def wait_next(self, last_seq, stop_event, timeout=0.25):
+        with self._cond:
+            self._listener_seen_at = time.time()
             if self._seq <= last_seq and not stop_event.is_set():
                 self._cond.wait(timeout=timeout)
+            self._listener_seen_at = time.time()
             if stop_event.is_set() or self._seq <= last_seq or self._image is None:
                 return last_seq, None
             return self._seq, self._image
@@ -350,6 +370,7 @@ def render_mobile_html():
     let streaming = false;
     let facingMode = "environment";
     let sentFrames = 0;
+    let streamStartedAt = 0;
 
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
       liveControls.classList.remove("hidden");
@@ -358,13 +379,20 @@ def render_mobile_html():
     }
 
     function showVerdict(data) {
-      verdict.className = "verdict " + (data.faulty ? "faulty" : "ok");
-      const pct = (data.fault_probability * 100).toFixed(1) + "%";
-      verdict.textContent = data.faulty
-        ? `⚠ FAULTY (${data.defect_type}) · ${pct}`
-        : `✔ NOT FAULTY · ${pct}`;
       sentFrames += 1;
-      meta.textContent = `Frames streamed: ${sentFrames}`;
+      const elapsed = Math.max(0.1, (performance.now() - streamStartedAt) / 1000);
+      const fps = (sentFrames / elapsed).toFixed(1);
+      if (data && typeof data.fault_probability === "number") {
+        verdict.className = "verdict " + (data.faulty ? "faulty" : "ok");
+        const pct = (data.fault_probability * 100).toFixed(1) + "%";
+        verdict.textContent = data.faulty
+          ? `⚠ FAULTY (${data.defect_type}) · ${pct}`
+          : `✔ NOT FAULTY · ${pct}`;
+      } else {
+        verdict.className = "verdict idle";
+        verdict.textContent = "Streaming live to dashboard...";
+      }
+      meta.textContent = `Frames streamed: ${sentFrames} · ${fps} FPS`;
     }
 
     async function postBlob(blob) {
@@ -380,11 +408,11 @@ def render_mobile_html():
         const w = video.videoWidth;
         const h = video.videoHeight;
         if (!w || !h) return resolve(null);
-        const scale = Math.min(1, 720 / Math.max(w, h));
+        const scale = Math.min(1, 480 / Math.max(w, h));
         canvas.width = Math.max(1, Math.round(w * scale));
         canvas.height = Math.max(1, Math.round(h * scale));
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        canvas.toBlob(resolve, "image/jpeg", 0.82);
+        canvas.toBlob(resolve, "image/jpeg", 0.72);
       });
     }
 
@@ -398,7 +426,7 @@ def render_mobile_html():
           verdict.className = "verdict idle";
           verdict.textContent = "Stream error: " + err.message;
         }
-        const wait = Math.max(50, 380 - (performance.now() - t0));
+        const wait = Math.max(15, 100 - (performance.now() - t0));
         await new Promise((r) => setTimeout(r, wait));
       }
     }
@@ -407,13 +435,15 @@ def render_mobile_html():
       stopCamera();
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: { facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 20 } },
           audio: false,
         });
         video.srcObject = stream;
         await video.play();
         video.classList.remove("hidden");
         preview.classList.add("hidden");
+        sentFrames = 0;
+        streamStartedAt = performance.now();
         streaming = true;
         toggleLiveBtn.textContent = "⏹ Stop Live Camera";
         toggleLiveBtn.className = "btn btn-danger";

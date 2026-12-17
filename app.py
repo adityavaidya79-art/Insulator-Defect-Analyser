@@ -45,7 +45,8 @@ DEFECT_NAMES = {"good": "Good", "rust": "Rust / corrosion", "missing-cap": "Miss
 BOX_LABELS = {"rust": "rust", "missing-cap": "missing cap", "bird-nest": "bird nest"}
 EXAMPLES = sorted(str(p) for p in (ROOT / "examples").glob("*.jpg"))
 OUT_ROOT = Path(tempfile.gettempdir()) / "fault_reports"   # per-request folders, removed after an hour
-LIVE_STREAM_EVERY = 0.5
+LIVE_STREAM_EVERY = 0.25
+LIVE_WIFI_INTERVAL = 0.15
 LIVE_AUTO_LOG_COOLDOWN = 3.0
 MAX_LIVE_LOG = 100
 SOURCE_LAPTOP = "Laptop webcam"
@@ -107,9 +108,9 @@ def _probs_dict(r):
     return {DEFECT_NAMES[c]: p for c, p in r["class_probabilities"].items()}
 
 
-def _render_overlays(img, r, include_heatmap=True):
-    marked_img = draw_regions(img, r["regions"], BOX_LABELS.get(r["defect_type"], ""))
-    heat_img = heatmap_overlay(img, r["activation_map"]) if include_heatmap and r["activation_map"] is not None else None
+def _render_overlays(img, r, include_heatmap=True, max_side=1280):
+    marked_img = draw_regions(img, r["regions"], BOX_LABELS.get(r["defect_type"], ""), max_side=max_side)
+    heat_img = heatmap_overlay(img, r["activation_map"], max_side=max_side) if include_heatmap and r["activation_map"] is not None else None
     return marked_img, heat_img
 
 
@@ -255,11 +256,12 @@ def _append_live_log(state, img, r, marked_img, heat_img, ts_label):
 def _evaluate_live_pil(img, show_heatmap, auto_log, threshold, state):
     state = state or _empty_live_state()
     t0 = time.perf_counter()
-    r = detector.predict(img, locate=True, threshold=threshold)
+    r = detector.predict(img, locate=True, threshold=threshold, tta=False)
     latency_ms = (time.perf_counter() - t0) * 1000.0
-    marked_img, heat_img = _render_overlays(img, r, include_heatmap=show_heatmap)
+    marked_img, heat_img = _render_overlays(img, r, include_heatmap=show_heatmap, max_side=640)
     now = time.time()
     ts_label = datetime.now().strftime("%H:%M:%S")
+    logged = False
 
     state["frames"] += 1
     state["last_frame"] = img
@@ -269,7 +271,13 @@ def _evaluate_live_pil(img, show_heatmap, auto_log, threshold, state):
         if auto_log and (now - state["last_log_ts"] >= LIVE_AUTO_LOG_COOLDOWN):
             state["last_log_ts"] = now
             _append_live_log(state, img, r, marked_img, heat_img, ts_label)
+            logged = True
 
+    MOBILE_HUB.set_result({
+        "faulty": r["faulty"],
+        "defect_type": DEFECT_NAMES[r["defect_type"]] if r["faulty"] else None,
+        "fault_probability": r["fault_probability"],
+    })
     heat_out = gr.Image(value=heat_img, visible=bool(show_heatmap and heat_img is not None))
     return (
         verdict_html(r, latency_ms=latency_ms),
@@ -277,8 +285,8 @@ def _evaluate_live_pil(img, show_heatmap, auto_log, threshold, state):
         marked_img,
         heat_out,
         live_stats_html(state),
-        list(reversed(state["rows"])),
-        list(reversed(state["gallery"])),
+        list(reversed(state["rows"])) if logged else gr.skip(),
+        list(reversed(state["gallery"])) if logged else gr.skip(),
         state,
     )
 
@@ -327,7 +335,7 @@ def stream_wifi_camera(url, show_heatmap, auto_log, threshold, state):
     state = state or _empty_live_state()
     stop_event = _new_stream_stop(state)
     try:
-        for img in iter_stream_frames(url, stop_event, min_interval=LIVE_STREAM_EVERY):
+        for img in iter_stream_frames(url, stop_event, min_interval=LIVE_WIFI_INTERVAL):
             if stop_event.is_set():
                 break
             outputs = _evaluate_live_pil(img, show_heatmap, auto_log, threshold, state)
@@ -356,7 +364,7 @@ def listen_mobile_camera(show_heatmap, auto_log, threshold, state):
     mobile_url, _ = _mobile_live_url()
     yield (*(gr.skip(),) * 8, f"Listening for live phone video from `{mobile_url}`...")
     while not stop_event.is_set():
-        last_seq, img = MOBILE_HUB.wait_next(last_seq, stop_event, timeout=0.5)
+        last_seq, img = MOBILE_HUB.wait_next(last_seq, stop_event, timeout=0.25)
         if stop_event.is_set():
             break
         if img is None:
@@ -526,8 +534,8 @@ with gr.Blocks(title="Transmission Line Defect Classifier", delete_cache=(3600, 
             with gr.Column(scale=1):
                 live_verdict = gr.HTML(LIVE_EMPTY_VERDICT)
                 with gr.Row():
-                    live_marked = gr.Image(label="Live detection (red boxes)", height=340, interactive=False)
-                    live_heatmap = gr.Image(label="Live heatmap", height=340, interactive=False, visible=False)
+                    live_marked = gr.Image(label="Live detection (red boxes)", height=340, interactive=False, format="jpeg")
+                    live_heatmap = gr.Image(label="Live heatmap", height=340, interactive=False, visible=False, format="jpeg")
                 live_probs = gr.Label(label="Live class probabilities", num_top_classes=4)
 
         live_stats = gr.HTML(live_stats_html(_empty_live_state()))
@@ -616,7 +624,10 @@ def _register_mobile_routes(web):
         raw = await file.read()
         img = ImageOps.exif_transpose(Image.open(BytesIO(raw))).convert("RGB")
         MOBILE_HUB.push(img)
-        r = detector.predict(img, locate=False)
+        if MOBILE_HUB.has_active_listener():
+            latest = MOBILE_HUB.get_result()
+            return JSONResponse(latest or {"status": "streaming"})
+        r = detector.predict(img, locate=False, tta=False)
         return JSONResponse({
             "faulty": r["faulty"],
             "defect_type": DEFECT_NAMES[r["defect_type"]] if r["faulty"] else None,
